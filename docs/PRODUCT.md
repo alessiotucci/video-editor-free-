@@ -1,0 +1,6 @@
+- This application is an Android video editor.
+- Do not implement camera recording or camera capture.
+- Import existing media using Android's system media picker.
+- Do not implement social media integrations.
+- Do not implement cloud functionality.
+- AI functionality is outside the initial MVP.

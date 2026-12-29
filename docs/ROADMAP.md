@@ -1,0 +1,6 @@
+- Never implement multiple milestones in one task.
+- Do not introduce speculative architecture.
+- Do not add a dependency without first explaining why it is needed.
+- Preserve the existing architecture unless a change is justified.
+- Never report a feature as working without testing it.
+- Distinguish implemented functionality from placeholders.

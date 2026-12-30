@@ -8,10 +8,19 @@ import androidx.lifecycle.viewModelScope
 import com.openfold.app.OpenFoldApplication
 import com.openfold.app.data.EditHistory
 import com.openfold.app.data.EditorProject
+import com.openfold.app.data.ExportFailure
+import com.openfold.app.data.ExportQuality
+import com.openfold.app.data.ExportStage
+import com.openfold.app.data.ExportedVideo
 import com.openfold.app.data.ImportFailure
 import com.openfold.app.data.ImportPhase
 import com.openfold.app.data.ImportProgress
 import com.openfold.app.data.MediaAsset
+import com.openfold.app.data.MediaExporter
+import com.openfold.app.data.exportFailureMessage
+import com.openfold.app.data.exportFailureTitle
+import com.openfold.app.data.exportValidationMessage
+import com.openfold.app.data.validateExportProject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -38,11 +47,28 @@ sealed interface ImportState {
     data class Failed(val message: String, val batch: Boolean = false) : ImportState
 }
 
+sealed interface ExportState {
+    data object Idle : ExportState
+    data class Active(
+        val qualityLabel: String,
+        val stage: ExportStage,
+        val cancelling: Boolean = false,
+    ) : ExportState
+
+    data class Success(val video: ExportedVideo) : ExportState
+    data class Failed(
+        val quality: ExportQuality,
+        val title: String,
+        val message: String,
+        val errorCode: Int?,
+    ) : ExportState
+}
+
 data class EditorUiState(
     val isRestoring: Boolean = true,
     val project: EditorProject? = null,
-    val selectedClipId: String? = null,
     val import: ImportState = ImportState.Idle,
+    val export: ExportState = ExportState.Idle,
     val saveFailed: Boolean = false,
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
@@ -56,7 +82,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val restoreCompleted = CompletableDeferred<Unit>()
     private val saveMutex = Mutex()
     private val history = EditHistory<EditorProject>()
+    private val exporter = MediaExporter(application)
     private var importJob: Job? = null
+    private var exportJob: Job? = null
+    private var exportToken = 0L
 
     init {
         viewModelScope.launch {
@@ -68,7 +97,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     state.copy(
                         isRestoring = false,
                         project = project,
-                        selectedClipId = resolveSelection(state.selectedClipId, project),
                     )
                 }
             } catch (e: CancellationException) {
@@ -80,12 +108,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 restoreCompleted.complete(Unit)
             }
         }
-    }
-
-    private fun resolveSelection(selected: String?, project: EditorProject?): String? {
-        if (project == null) return null
-        return selected?.takeIf { id -> project.clips.any { it.id == id } }
-            ?: project.clips.firstOrNull()?.id
     }
 
     /**
@@ -190,7 +212,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { state ->
             state.copy(
                 project = updated,
-                selectedClipId = resolveSelection(state.selectedClipId, updated),
                 import = ImportState.Idle,
                 saveFailed = false,
                 canUndo = history.canUndo,
@@ -211,17 +232,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun dismissImportError() {
         _uiState.update { state ->
             if (state.import is ImportState.Failed) state.copy(import = ImportState.Idle) else state
-        }
-    }
-
-    fun selectClip(clipId: String) {
-        _uiState.update { state ->
-            val project = state.project
-            if (project != null && project.clips.any { it.id == clipId }) {
-                state.copy(selectedClipId = clipId)
-            } else {
-                state
-            }
         }
     }
 
@@ -257,7 +267,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { state ->
             state.copy(
                 project = updated,
-                selectedClipId = resolveSelection(state.selectedClipId, updated),
                 canUndo = history.canUndo,
                 canRedo = history.canRedo,
             )
@@ -269,7 +278,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { state ->
             state.copy(
                 project = project,
-                selectedClipId = resolveSelection(state.selectedClipId, project),
                 canUndo = history.canUndo,
                 canRedo = history.canRedo,
             )
@@ -295,6 +303,121 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         }
+    }
+
+    /**
+     * Starts a real multi-clip export of the current project snapshot. Only one
+     * export runs at a time; progress and the result are exposed through
+     * [EditorUiState.export].
+     */
+    fun startExport(quality: ExportQuality) {
+        val state = _uiState.value
+        if (state.export is ExportState.Active || state.import is ImportState.Active) return
+        val project = state.project ?: return
+        val validation = validateExportProject(project)
+        if (validation != null) {
+            _uiState.update { current ->
+                current.copy(
+                    export = ExportState.Failed(
+                        quality = quality,
+                        title = "Can't export yet",
+                        message = exportValidationMessage(validation),
+                        errorCode = null,
+                    ),
+                )
+            }
+            return
+        }
+
+        val token = ++exportToken
+        _uiState.update { current ->
+            current.copy(export = ExportState.Active(quality.label, ExportStage.Preparing))
+        }
+        exportJob = viewModelScope.launch {
+            try {
+                val video = exporter.export(project, quality) { stage ->
+                    if (exportToken == token) {
+                        _uiState.update { current ->
+                            val active = current.export as? ExportState.Active
+                            if (active != null) {
+                                current.copy(export = active.copy(stage = stage))
+                            } else {
+                                current
+                            }
+                        }
+                    }
+                }
+                if (exportToken == token) {
+                    _uiState.update { current ->
+                        current.copy(export = ExportState.Success(video))
+                    }
+                }
+            } catch (e: CancellationException) {
+                if (exportToken == token) {
+                    _uiState.update { current -> current.copy(export = ExportState.Idle) }
+                }
+                throw e
+            } catch (e: ExportFailure) {
+                if (exportToken == token) {
+                    _uiState.update { current ->
+                        current.copy(
+                            export = ExportState.Failed(quality, e.title, e.message, e.errorCode),
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Export failed unexpectedly", e)
+                if (exportToken == token) {
+                    _uiState.update { current ->
+                        current.copy(
+                            export = ExportState.Failed(
+                                quality = quality,
+                                title = exportFailureTitle(null),
+                                message = exportFailureMessage(null),
+                                errorCode = null,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /** Requests cancellation of the active export; the dialog closes once cleanup finishes. */
+    fun cancelExport() {
+        val active = _uiState.value.export as? ExportState.Active ?: return
+        if (active.cancelling) return
+        _uiState.update { current ->
+            val stillActive = current.export as? ExportState.Active
+            if (stillActive != null) {
+                current.copy(export = stillActive.copy(cancelling = true))
+            } else {
+                current
+            }
+        }
+        exportJob?.cancel()
+    }
+
+    /** Retries a failed export with the quality the user originally chose. */
+    fun retryExport() {
+        val failed = _uiState.value.export as? ExportState.Failed ?: return
+        startExport(failed.quality)
+    }
+
+    /** Closes a success or failure dialog; active exports cannot be dismissed. */
+    fun dismissExportResult() {
+        _uiState.update { current ->
+            if (current.export is ExportState.Active) {
+                current
+            } else {
+                current.copy(export = ExportState.Idle)
+            }
+        }
+    }
+
+    override fun onCleared() {
+        exportJob?.cancel()
+        super.onCleared()
     }
 
     private companion object {

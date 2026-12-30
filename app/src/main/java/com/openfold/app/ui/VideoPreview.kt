@@ -1,5 +1,6 @@
 package com.openfold.app.ui
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -33,7 +34,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -43,9 +46,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.ui.PlayerView
 
-/** Video surface with loading and error overlays; playback is driven by [TimelinePlayer]. */
+/**
+ * Video surface with loading and error overlays; playback is driven by
+ * [TimelinePlayer]. While scrubbing, [proxyFrame] is a small cached frame for
+ * the exact playhead position drawn over the surface until ExoPlayer confirms
+ * the full-resolution target frame is on screen.
+ */
 @Composable
-fun PreviewSurface(player: TimelinePlayer, modifier: Modifier = Modifier) {
+fun PreviewSurface(
+    player: TimelinePlayer,
+    modifier: Modifier = Modifier,
+    proxyFrame: ImageBitmap? = null,
+) {
     val playbackError = player.playbackError
     Box(modifier = modifier.background(Color.Black), contentAlignment = Alignment.Center) {
         AndroidView(
@@ -64,6 +76,15 @@ fun PreviewSurface(player: TimelinePlayer, modifier: Modifier = Modifier) {
             },
             modifier = Modifier.fillMaxSize(),
         )
+
+        if (proxyFrame != null) {
+            Image(
+                bitmap = proxyFrame,
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Fit,
+            )
+        }
 
         if (playbackError != null) {
             Column(

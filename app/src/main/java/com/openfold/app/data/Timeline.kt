@@ -47,24 +47,7 @@ data class EditorProject(
      * Maps a project position to a clip and clip-local position. A boundary
      * belongs to the following clip; the project end maps to the last clip end.
      */
-    fun locate(positionMs: Long): PlayheadLocation? {
-        if (clips.isEmpty()) return null
-        val target = positionMs.coerceIn(0L, totalDurationMs)
-        var start = 0L
-        clips.forEachIndexed { index, clip ->
-            val end = start + clip.durationMs
-            if (target < end || index == clips.lastIndex) {
-                return PlayheadLocation(
-                    index = index,
-                    clip = clip,
-                    clipStartMs = start,
-                    localMs = (target - start).coerceIn(0L, clip.durationMs),
-                )
-            }
-            start = end
-        }
-        return null
-    }
+    fun locate(positionMs: Long): PlayheadLocation? = clips.locateAt(positionMs)
 
     /** Appends imported assets in the given order; never sorts or merges them. */
     fun appendImported(newAssets: List<MediaAsset>, clipIds: List<String>): EditorProject {
@@ -129,6 +112,32 @@ data class PlayheadLocation(
     val localMs: Long,
 ) {
     val globalMs: Long get() = clipStartMs + localMs
+}
+
+/**
+ * Maps a timeline position onto [this] clip list. The single rule shared by
+ * playback, scrubbing, labels and selection: a boundary belongs to the next
+ * clip, and positions outside the timeline clamp to its ends.
+ */
+fun List<TimelineClip>.locateAt(positionMs: Long): PlayheadLocation? {
+    if (isEmpty()) return null
+    var total = 0L
+    for (clip in this) total += clip.durationMs
+    val target = positionMs.coerceIn(0L, total)
+    var start = 0L
+    forEachIndexed { index, clip ->
+        val end = start + clip.durationMs
+        if (target < end || index == lastIndex) {
+            return PlayheadLocation(
+                index = index,
+                clip = clip,
+                clipStartMs = start,
+                localMs = (target - start).coerceIn(0L, clip.durationMs),
+            )
+        }
+        start = end
+    }
+    return null
 }
 
 /** Moves the in point; the out point is fixed and a minimum length is kept. */

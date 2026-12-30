@@ -188,7 +188,8 @@ fun TimelineView(
     isPlaying: Boolean,
     isTrimming: Boolean,
     onScrubStart: () -> Unit,
-    onSeek: (Long) -> Unit,
+    onScrub: (Long) -> Unit,
+    onScrubEnd: () -> Unit,
     onSelectClip: (clipId: String) -> Unit,
     onTrimStart: (clipId: String) -> Unit,
     onTrimPreview: (TrimPreview) -> Unit,
@@ -208,10 +209,12 @@ fun TimelineView(
         initial = geometry.timeToPx(playheadMs).roundToInt().coerceAtLeast(0),
     )
     var reorderDrag by remember { mutableStateOf<ReorderDrag?>(null) }
+    var scrubbing by remember { mutableStateOf(false) }
 
     val latestOnScrubStart by rememberUpdatedState(onScrubStart)
+    val latestOnScrub by rememberUpdatedState(onScrub)
+    val latestOnScrubEnd by rememberUpdatedState(onScrubEnd)
     val latestOnSelectClip by rememberUpdatedState(onSelectClip)
-    val latestOnSeek by rememberUpdatedState(onSeek)
     val latestOnReorder by rememberUpdatedState(onReorder)
     val latestOnTrimStart by rememberUpdatedState(onTrimStart)
     val latestOnTrimPreview by rememberUpdatedState(onTrimPreview)
@@ -223,8 +226,10 @@ fun TimelineView(
     val latestGeometry by rememberUpdatedState(geometry)
 
     // Follow playhead changes (playback, clip tap, trim/reorder commit) by scrolling.
-    LaunchedEffect(playheadMs, geometry, isPlaying, isTrimming) {
-        if (isTrimming) return@LaunchedEffect
+    // While the user is dragging or flinging the timeline the scroll position is
+    // the source of truth, so follow scrolling must not fight the gesture.
+    LaunchedEffect(playheadMs, geometry, isPlaying, isTrimming, scrubbing) {
+        if (isTrimming || scrubbing) return@LaunchedEffect
         var target = geometry.timeToPx(playheadMs).roundToInt().coerceAtLeast(0)
         if (target > scrollState.maxValue) {
             // Content may not be measured at its new width yet after a timeline edit.
@@ -236,13 +241,28 @@ fun TimelineView(
         }
     }
 
-    // User scrolling scrubs the fixed playhead while paused.
+    // User scrolling scrubs the fixed playhead. One collector observes both the
+    // offset and whether a drag/fling is still running, so the final offset is
+    // always delivered before the scrub-end signal.
     LaunchedEffect(scrollState) {
-        snapshotFlow { scrollState.value }.collect { px ->
-            if (latestIsPlaying || !latestCanScrub) return@collect
-            val targetPx = latestGeometry.timeToPx(latestPlayheadMs)
-            if (abs(px - targetPx) > SCROLL_SYNC_TOLERANCE_PX) {
-                latestOnSeek(latestGeometry.pxToTime(px.toFloat()))
+        snapshotFlow { scrollState.value to scrollState.isScrollInProgress }.collect { (px, inProgress) ->
+            if (!latestCanScrub) {
+                if (scrubbing) {
+                    scrubbing = false
+                    latestOnScrubEnd()
+                }
+                return@collect
+            }
+            if (!latestIsPlaying) {
+                val targetPx = latestGeometry.timeToPx(latestPlayheadMs)
+                if (abs(px - targetPx) > SCROLL_SYNC_TOLERANCE_PX) {
+                    scrubbing = true
+                    latestOnScrub(latestGeometry.pxToTime(px.toFloat()))
+                }
+            }
+            if (!inProgress && scrubbing) {
+                scrubbing = false
+                latestOnScrubEnd()
             }
         }
     }

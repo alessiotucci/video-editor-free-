@@ -15,9 +15,11 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -37,14 +39,15 @@ import com.openfold.app.data.ExportQuality
 private val CONTROL_SHAPE = RoundedCornerShape(10.dp)
 
 /**
- * Header actions: a neutral quality selector limited to sizes this device can
- * encode, and the high-contrast Export button. Export itself is not wired to a
- * pipeline yet; [onExport] reports that honestly instead of simulating one.
+ * Header actions: a neutral quality selector limited to H.264 sizes this device
+ * can encode, and the high-contrast Export button. Both are disabled while an
+ * export is running so the quality and project snapshot cannot change mid-job.
  */
 @Composable
 fun ExportHeaderActions(
     qualities: List<ExportQuality>,
     selectedQuality: ExportQuality?,
+    exporting: Boolean,
     onSelectQuality: (ExportQuality) -> Unit,
     onExport: () -> Unit,
     modifier: Modifier = Modifier,
@@ -54,7 +57,7 @@ fun ExportHeaderActions(
         Box {
             OutlinedButton(
                 onClick = { menuOpen = true },
-                enabled = qualities.isNotEmpty(),
+                enabled = qualities.isNotEmpty() && !exporting,
                 modifier = Modifier
                     .height(40.dp)
                     .semantics {
@@ -110,6 +113,7 @@ fun ExportHeaderActions(
         Spacer(Modifier.width(8.dp))
         Button(
             onClick = onExport,
+            enabled = selectedQuality != null && !exporting,
             modifier = Modifier.height(40.dp),
             shape = CONTROL_SHAPE,
             colors = ButtonDefaults.buttonColors(
@@ -118,14 +122,22 @@ fun ExportHeaderActions(
             ),
             contentPadding = PaddingValues(horizontal = 14.dp),
         ) {
-            Icon(
-                imageVector = Icons.Rounded.FileDownload,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-            )
+            if (exporting) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = LocalContentColor.current,
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.FileDownload,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
             Spacer(Modifier.width(6.dp))
             Text(
-                text = "Export",
+                text = if (exporting) "Exporting…" else "Export",
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,

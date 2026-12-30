@@ -50,12 +50,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
@@ -78,9 +81,15 @@ import com.openfold.app.data.TimelineClip
 import com.openfold.app.data.TrimPreview
 import com.openfold.app.data.applyTrimPreview
 import com.openfold.app.data.deviceExportQualities
+import com.openfold.app.data.locateAt
 import com.openfold.app.ui.theme.OpenFoldTheme
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import kotlin.math.roundToInt
 
 private const val MAX_PICK_ITEMS = 20
@@ -137,11 +146,14 @@ fun OpenFoldApp(viewModel: EditorViewModel = viewModel()) {
 
                     else -> EditorScreen(
                         project = project,
-                        selectedClipId = state.selectedClipId ?: project.clips.first().id,
+                        exportState = state.export,
                         saveFailed = state.saveFailed,
                         canUndo = state.canUndo,
                         canRedo = state.canRedo,
-                        onSelectClip = viewModel::selectClip,
+                        onExport = viewModel::startExport,
+                        onCancelExport = viewModel::cancelExport,
+                        onRetryExport = viewModel::retryExport,
+                        onDismissExport = viewModel::dismissExportResult,
                         onTrimClip = viewModel::trimClip,
                         onReorderClip = viewModel::reorderClip,
                         onAddClips = pickVideos,
@@ -413,14 +425,35 @@ private fun ImportFailedScreen(
     }
 }
 
+private data class ActiveClipState(
+    val index: Int,
+    val clip: TimelineClip,
+    val asset: MediaAsset,
+    val clipStartMs: Long,
+    val localMs: Long,
+)
+
+private const val SEEK_DEBOUNCE_MS = 80L
+private const val RENDER_SETTLE_TIMEOUT_MS = 1200L
+private const val BOUNDARY_FALLBACK_WINDOW_MS = 80L
+
+private class ScrubSession {
+    var generation = 0L
+    var targetMs = 0L
+    var job: Job? = null
+}
+
 @Composable
 private fun EditorScreen(
     project: EditorProject,
-    selectedClipId: String,
+    exportState: ExportState,
     saveFailed: Boolean,
     canUndo: Boolean,
     canRedo: Boolean,
-    onSelectClip: (String) -> Unit,
+    onExport: (ExportQuality) -> Unit,
+    onCancelExport: () -> Unit,
+    onRetryExport: () -> Unit,
+    onDismissExport: () -> Unit,
     onTrimClip: (String, Long, Long) -> Unit,
     onReorderClip: (Int, Int) -> Unit,
     onAddClips: () -> Unit,
@@ -432,14 +465,16 @@ private fun EditorScreen(
     val player = remember { TimelinePlayer(context) }
 
     val clips = project.clips
-    val selectedIndex = clips.indexOfFirst { it.id == selectedClipId }.let { if (it < 0) 0 else it }
-    val selectedClip = clips[selectedIndex]
-    val selectedAsset = project.assetFor(selectedClip) ?: project.assets.first()
 
-    var playheadMs by remember { mutableLongStateOf(project.clipStartMs(selectedIndex)) }
+    var playheadMs by remember { mutableLongStateOf(0L) }
     var trimPreview by remember { mutableStateOf<TrimPreview?>(null) }
     var fullscreen by rememberSaveable { mutableStateOf(false) }
-    var showExportInfo by rememberSaveable { mutableStateOf(false) }
+    var proxyFrame by remember { mutableStateOf<ImageBitmap?>(null) }
+    var proxyClipId by remember { mutableStateOf<String?>(null) }
+    var scrubActive by remember { mutableStateOf(false) }
+    val scrubSession = remember { ScrubSession() }
+    val scrubLoader = remember { ScrubFrameLoader() }
+    val scope = rememberCoroutineScope()
 
     val qualities = remember { deviceExportQualities() }
     var selectedQualityLabel by rememberSaveable { mutableStateOf<String?>(null) }
@@ -481,20 +516,117 @@ private fun EditorScreen(
     val displayTotalMs = remember(displayClips) { displayClips.sumOf { it.durationMs } }
     val shownPlayheadMs = playheadMs.coerceIn(0L, displayTotalMs)
     val isTrimming = effectiveTrimPreview != null
-    val displaySelectedClip = displayClips.getOrNull(selectedIndex) ?: selectedClip
-    val playheadIndex = remember(displayClips, shownPlayheadMs) {
-        var elapsed = 0L
-        var found = 0
-        for (i in displayClips.indices) {
-            elapsed += displayClips[i].durationMs
-            found = i
-            if (shownPlayheadMs < elapsed || i == displayClips.lastIndex) break
-        }
-        found
+    // One shared derivation for the active clip: both labels, the selected
+    // outline/trim handles and the toolbar all read this object.
+    val active = remember(displayClips, shownPlayheadMs, project.assets) {
+        val location = displayClips.locateAt(shownPlayheadMs)
+        val index = location?.index ?: 0
+        val clip = location?.clip ?: displayClips.first()
+        ActiveClipState(
+            index = index,
+            clip = clip,
+            asset = project.assetFor(clip) ?: project.assets.first(),
+            clipStartMs = location?.clipStartMs ?: 0L,
+            localMs = location?.localMs ?: 0L,
+        )
     }
-    val playheadAsset = displayClips.getOrNull(playheadIndex)
-        ?.let { project.assetFor(it) }
-        ?: selectedAsset
+    val displaySelectedClip = active.clip
+
+    fun cancelScrubSession() {
+        scrubSession.generation++
+        scrubSession.job?.cancel()
+        scrubSession.job = null
+        if (scrubActive) scrubActive = false
+        if (proxyFrame != null) proxyFrame = null
+        if (proxyClipId != null) proxyClipId = null
+    }
+
+    /**
+     * Picks the best proxy image for [targetMs] immediately from the cache and
+     * requests the exact frame if it is missing. A proxy is only ever shown for
+     * the clip the playhead is actually in: near a cut a prewarmed boundary
+     * frame of the same clip is used until the exact frame arrives, and a
+     * previous frame of the same clip covers decode latency.
+     */
+    fun updateProxy(snapshot: EditorProject, targetMs: Long): Long {
+        val generation = ++scrubSession.generation
+        val location = snapshot.clips.locateAt(targetMs)
+        val clip = location?.clip
+        val asset = clip?.let(snapshot::assetFor)
+        if (location == null || clip == null || asset == null) {
+            if (proxyFrame != null) proxyFrame = null
+            if (proxyClipId != null) proxyClipId = null
+            return generation
+        }
+        val file = asset.file(context.filesDir)
+        val lastSourceMs = (clip.sourceOutMs - 1L).coerceAtLeast(clip.sourceInMs)
+        val sourceMs = (clip.sourceInMs + location.localMs).coerceIn(clip.sourceInMs, lastSourceMs)
+        val exact = scrubLoader.peek(file, sourceMs)
+        val boundary = when {
+            exact != null -> null
+            location.localMs <= BOUNDARY_FALLBACK_WINDOW_MS -> scrubLoader.peek(file, clip.sourceInMs)
+            clip.durationMs - location.localMs <= BOUNDARY_FALLBACK_WINDOW_MS ->
+                scrubLoader.peek(file, lastSourceMs)
+            else -> null
+        }
+        val picked = exact ?: boundary
+        if (picked != null) {
+            proxyFrame = picked
+            proxyClipId = clip.id
+        } else if (proxyClipId != clip.id) {
+            // Never present another clip's frame as this clip's proxy.
+            if (proxyFrame != null) proxyFrame = null
+            if (proxyClipId != null) proxyClipId = null
+        }
+        if (exact == null) {
+            scrubLoader.requestInteractive(file, sourceMs) { bitmap ->
+                if (generation == scrubSession.generation) {
+                    proxyFrame = bitmap
+                    proxyClipId = clip.id
+                }
+            }
+        }
+        return generation
+    }
+
+    /**
+     * Coalesces the real ExoPlayer seek and keeps the proxy visible until
+     * ExoPlayer confirms the target frame has been rendered.
+     */
+    fun launchSettle(
+        snapshot: EditorProject,
+        targetMs: Long,
+        generation: Long,
+        delayMs: Long,
+    ) {
+        scrubSession.job?.cancel()
+        scrubSession.job = scope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            if (generation != scrubSession.generation) return@launch
+            val startedAt = android.os.SystemClock.elapsedRealtime()
+            val serial = player.seekTo(snapshot, targetMs)
+            var confirmed = false
+            if (serial > 0L) {
+                confirmed = withTimeoutOrNull(RENDER_SETTLE_TIMEOUT_MS) {
+                    snapshotFlow { player.renderedSeekSerial }.first { it >= serial }
+                    true
+                } ?: false
+            }
+            android.util.Log.d("OpenFoldScrub", "settle target=$targetMs delay=$delayMs serial=$serial confirmed=$confirmed elapsed=${android.os.SystemClock.elapsedRealtime() - startedAt}")
+            if (generation == scrubSession.generation) {
+                scrubSession.job = null
+                scrubActive = false
+                // Invalidate any proxy frame callback still in flight.
+                scrubSession.generation++
+                if (proxyFrame != null) proxyFrame = null
+                if (proxyClipId != null) proxyClipId = null
+            }
+        }
+    }
+
+    DisposableEffect(scrubLoader) {
+        onDispose { scrubLoader.close() }
+    }
 
     DisposableEffect(player, lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -508,52 +640,93 @@ private fun EditorScreen(
     }
 
     LaunchedEffect(project) {
+        cancelScrubSession()
         player.load(project, context.filesDir, playheadMs.coerceIn(0L, project.totalDurationMs))
     }
 
-    // When playback pauses or finishes, keep the playhead on the real position.
-    LaunchedEffect(player.isReady, player.isPlaying) {
-        if (player.isReady && !player.isPlaying) {
+    // Decode the first/last frame of every clip ahead of time so crossing a clip
+    // boundary while scrubbing can show a real frame immediately.
+    LaunchedEffect(project, context.filesDir) {
+        val frames: List<Pair<File, Long>> = buildList {
+            for (clip in project.clips) {
+                val asset = project.assetFor(clip) ?: continue
+                val file = asset.file(context.filesDir)
+                val start = clip.sourceInMs.coerceAtLeast(0L)
+                val end = (clip.sourceOutMs - 1L).coerceAtLeast(start)
+                add(file to start)
+                if (end != start) add(file to end)
+            }
+        }
+        scrubLoader.prewarm(frames)
+    }
+
+    // Only sync the playhead when playback itself pauses or ends. A pause
+    // triggered by touching or scrubbing the timeline keeps the scrub target.
+    var wasPlaying by remember { mutableStateOf(false) }
+    LaunchedEffect(player.isPlaying) {
+        val playing = player.isPlaying
+        if (wasPlaying && !playing && !scrubActive) {
             playheadMs = player.currentGlobalPositionMs()
         }
+        wasPlaying = playing
     }
 
     // Poll while playing; while paused the playhead is driven by explicit seeks.
-    LaunchedEffect(player.isReady, player.isPlaying) {
-        if (!player.isReady || !player.isPlaying) return@LaunchedEffect
+    LaunchedEffect(player.isReady, player.isPlaying, scrubActive) {
+        if (!player.isReady || !player.isPlaying || scrubActive) return@LaunchedEffect
         while (isActive) {
             playheadMs = player.currentGlobalPositionMs()
-            delay(50L)
+            delay(40L)
         }
     }
 
     val selectClip: (String) -> Unit = { clipId ->
-        player.pause()
-        val index = project.clips.indexOfFirst { it.id == clipId }
+        val snapshot = project
+        val index = snapshot.clips.indexOfFirst { it.id == clipId }
         if (index >= 0) {
-            val start = project.clipStartMs(index)
+            if (player.exoPlayer.playWhenReady) player.pause()
+            val start = snapshot.clipStartMs(index)
+            scrubActive = true
             playheadMs = start
-            player.seekTo(project, start)
-            onSelectClip(clipId)
+            scrubSession.targetMs = start
+            val generation = updateProxy(snapshot, start)
+            launchSettle(snapshot, start, generation, 0L)
         }
     }
 
-    val seekTo: (Long) -> Unit = { timeMs ->
-        val clamped = timeMs.coerceIn(0L, project.totalDurationMs)
-        playheadMs = clamped
-        player.seekTo(project, clamped)
+    // Called on every user scroll tick while dragging or flinging the timeline.
+    // The playhead/labels/outline update immediately; the ExoPlayer seek is
+    // debounced until scrolling settles.
+    val scrubTo: (Long) -> Unit = { rawMs ->
+        val snapshot = project
+        if (snapshot.clips.isNotEmpty()) {
+            val target = rawMs.coerceIn(0L, snapshot.totalDurationMs)
+            if (player.exoPlayer.playWhenReady) player.pause()
+            scrubActive = true
+            playheadMs = target
+            scrubSession.targetMs = target
+            val generation = updateProxy(snapshot, target)
+            launchSettle(snapshot, target, generation, SEEK_DEBOUNCE_MS)
+        }
+    }
+
+    val scrubEnd: () -> Unit = {
+        val snapshot = project
+        if (scrubActive && snapshot.clips.isNotEmpty()) {
+            launchSettle(snapshot, scrubSession.targetMs, scrubSession.generation, 0L)
+        }
     }
 
     val reorder: (Int, Int) -> Unit = { fromIndex, toIndex ->
         val updated = project.moveClip(fromIndex, toIndex)
         if (updated != project) {
+            cancelScrubSession()
             player.pause()
             trimPreview = null
             val movedId = project.clips.getOrNull(fromIndex)?.id
             if (movedId != null) {
                 val newIndex = updated.clips.indexOfFirst { it.id == movedId }
                 if (newIndex >= 0) playheadMs = updated.clipStartMs(newIndex)
-                onSelectClip(movedId)
             }
             onReorderClip(fromIndex, toIndex)
         }
@@ -564,6 +737,7 @@ private fun EditorScreen(
         if (preview != null) {
             val updated = project.trimClip(preview.clipId, preview.sourceInMs, preview.sourceOutMs)
             if (updated != project) {
+                cancelScrubSession()
                 val index = updated.clips.indexOfFirst { it.id == preview.clipId }
                 if (index >= 0) playheadMs = updated.clipStartMs(index)
                 player.pause()
@@ -575,34 +749,48 @@ private fun EditorScreen(
     }
 
     val resetTrim: () -> Unit = {
-        val updated = project.trimClip(selectedClip.id, 0L, selectedAsset.durationMs)
+        val clip = active.clip
+        val asset = active.asset
+        val updated = project.trimClip(clip.id, 0L, asset.durationMs)
         if (updated != project) {
+            cancelScrubSession()
             player.pause()
             trimPreview = null
-            val index = updated.clips.indexOfFirst { it.id == selectedClip.id }
+            val index = updated.clips.indexOfFirst { it.id == clip.id }
             if (index >= 0) playheadMs = updated.clipStartMs(index)
-            onTrimClip(selectedClip.id, 0L, selectedAsset.durationMs)
+            onTrimClip(clip.id, 0L, asset.durationMs)
         }
     }
 
-    // Undo/redo restore a real project snapshot; move the preview to the
-    // selected clip so trim handles and transport stay in agreement.
+    // Undo/redo restore a real project snapshot; keep the active clip under the
+    // playhead so trim handles, labels and the preview stay in agreement.
+    val activeClipId = active.clip.id
     val undoEdit: () -> Unit = {
+        cancelScrubSession()
         player.pause()
         trimPreview = null
         val restored = onUndo()
         if (restored != null) {
-            val index = restored.clips.indexOfFirst { it.id == selectedClipId }
-            if (index >= 0) playheadMs = restored.clipStartMs(index)
+            val index = restored.clips.indexOfFirst { it.id == activeClipId }
+            playheadMs = if (index >= 0) {
+                restored.clipStartMs(index)
+            } else {
+                playheadMs.coerceIn(0L, restored.totalDurationMs)
+            }
         }
     }
     val redoEdit: () -> Unit = {
+        cancelScrubSession()
         player.pause()
         trimPreview = null
         val restored = onRedo()
         if (restored != null) {
-            val index = restored.clips.indexOfFirst { it.id == selectedClipId }
-            if (index >= 0) playheadMs = restored.clipStartMs(index)
+            val index = restored.clips.indexOfFirst { it.id == activeClipId }
+            playheadMs = if (index >= 0) {
+                restored.clipStartMs(index)
+            } else {
+                playheadMs.coerceIn(0L, restored.totalDurationMs)
+            }
         }
     }
 
@@ -621,8 +809,9 @@ private fun EditorScreen(
                 ExportHeaderActions(
                     qualities = qualities,
                     selectedQuality = selectedQuality,
+                    exporting = exportState is ExportState.Active,
                     onSelectQuality = { selectedQualityLabel = it.label },
-                    onExport = { showExportInfo = true },
+                    onExport = { selectedQuality?.let(onExport) },
                 )
             }
 
@@ -634,6 +823,7 @@ private fun EditorScreen(
                 PreviewSurface(
                     player = player,
                     modifier = Modifier.fillMaxSize(),
+                    proxyFrame = proxyFrame,
                 )
                 FilledTonalIconButton(
                     onClick = { fullscreen = true },
@@ -661,7 +851,7 @@ private fun EditorScreen(
                 totalDurationMs = displayTotalMs,
                 canUndo = canUndo,
                 canRedo = canRedo,
-                infoLine = "Clip ${playheadIndex + 1} of ${clips.size} · ${playheadAsset.displayName}",
+                infoLine = "Clip ${active.index + 1} of ${clips.size} · ${active.asset.displayName}",
                 onTogglePlay = { player.togglePlay(project, shownPlayheadMs) },
                 onUndo = undoEdit,
                 onRedo = redoEdit,
@@ -671,12 +861,13 @@ private fun EditorScreen(
                 project = project,
                 filesDir = context.filesDir,
                 displayClips = displayClips,
-                selectedClipId = selectedClipId,
+                selectedClipId = active.clip.id,
                 playheadMs = shownPlayheadMs,
                 isPlaying = player.isPlaying,
                 isTrimming = isTrimming,
                 onScrubStart = { player.pause() },
-                onSeek = seekTo,
+                onScrub = scrubTo,
+                onScrubEnd = scrubEnd,
                 onSelectClip = selectClip,
                 onTrimStart = { player.pause() },
                 onTrimPreview = { preview -> trimPreview = preview },
@@ -698,33 +889,23 @@ private fun EditorScreen(
 
             BottomToolbar(
                 selectedClip = displaySelectedClip,
-                asset = selectedAsset,
-                selectedIndex = selectedIndex,
+                asset = active.asset,
+                selectedIndex = active.index,
                 clipCount = clips.size,
                 onResetTrim = resetTrim,
-                onMoveLeft = { reorder(selectedIndex, selectedIndex - 1) },
-                onMoveRight = { reorder(selectedIndex, selectedIndex + 1) },
+                onMoveLeft = { reorder(active.index, active.index - 1) },
+                onMoveRight = { reorder(active.index, active.index + 1) },
                 onAddClips = onAddClips,
             )
         }
     }
 
-    if (showExportInfo) {
-        AlertDialog(
-            onDismissRequest = { showExportInfo = false },
-            title = { Text("Export isn't available yet") },
-            text = {
-                Text(
-                    "This version can edit and preview the timeline, but video export hasn't been built yet. Nothing was exported; your edits stay saved on this device.",
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { showExportInfo = false }) {
-                    Text("OK")
-                }
-            },
-        )
-    }
+    ExportDialogs(
+        state = exportState,
+        onCancel = onCancelExport,
+        onRetry = onRetryExport,
+        onDismiss = onDismissExport,
+    )
 }
 
 @Composable

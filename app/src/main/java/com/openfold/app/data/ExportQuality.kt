@@ -14,9 +14,9 @@ fun supportedExportQualities(isSupported: (ExportQuality) -> Boolean): List<Expo
     ExportQuality.entries.filter(isSupported)
 
 /**
- * Lists the qualities this device has a video encoder for. The export pipeline
- * itself is not implemented yet; this only keeps unsupported sizes out of the
- * selector. Failures yield an empty list rather than guessing.
+ * Lists the qualities this device has an H.264 (`video/avc`) encoder for.
+ * Export always writes H.264/AAC MP4, so an HEVC-only encoder cannot serve a
+ * quality. Failures yield an empty list rather than guessing.
  */
 fun deviceExportQualities(): List<ExportQuality> {
     val codecs = try {
@@ -27,9 +27,8 @@ fun deviceExportQualities(): List<ExportQuality> {
     return supportedExportQualities { quality ->
         codecs.any { info ->
             info.isEncoder && info.supportedTypes.any { type ->
-                val isVideo = type.equals("video/avc", ignoreCase = true) ||
-                    type.equals("video/hevc", ignoreCase = true)
-                isVideo && info.supportsSize(type, quality.width, quality.height)
+                type.equals("video/avc", ignoreCase = true) &&
+                    info.supportsSize(type, quality.width, quality.height)
             }
         }
     }

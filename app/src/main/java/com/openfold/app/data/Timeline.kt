@@ -1,6 +1,7 @@
 package com.openfold.app.data
 
 const val MIN_CLIP_DURATION_MS = 100L
+const val MIN_SPLIT_DURATION_MS = 300L
 
 /**
  * Lanes of the editor timeline. Only [VIDEO] holds editable items in this
@@ -9,7 +10,20 @@ const val MIN_CLIP_DURATION_MS = 100L
  * referencing [EditorProject.assets] non-destructively, so they can share the
  * same time-based lane geometry and undo history.
  */
-enum class TimelineTrack { VIDEO, AUDIO, TEXT }
+enum class TrackType { VIDEO, AUDIO, TEXT }
+
+/** Selection target; audio/text items are token-only until those tracks can be edited. */
+data class SelectedItem(
+    val id: String,
+    val trackType: TrackType = TrackType.VIDEO,
+)
+
+/** Transient one-shot split highlight; [triggerId] changes on every split. */
+data class SplitFlashState(
+    val leftClipId: String,
+    val rightClipId: String,
+    val triggerId: Long,
+)
 
 /**
  * One entry on the timeline. It references a source asset and a non-destructive
@@ -50,7 +64,15 @@ data class EditorProject(
     fun locate(positionMs: Long): PlayheadLocation? = clips.locateAt(positionMs)
 
     /** Appends imported assets in the given order; never sorts or merges them. */
-    fun appendImported(newAssets: List<MediaAsset>, clipIds: List<String>): EditorProject {
+    fun appendImported(newAssets: List<MediaAsset>, clipIds: List<String>): EditorProject =
+        insertImported(newAssets, clipIds, clips.size)
+
+    /** Inserts imported assets at [atIndex] in the given order; never sorts or merges them. */
+    fun insertImported(
+        newAssets: List<MediaAsset>,
+        clipIds: List<String>,
+        atIndex: Int,
+    ): EditorProject {
         require(newAssets.size == clipIds.size) { "Each imported asset needs exactly one clip id" }
         val newClips = newAssets.mapIndexed { index, asset ->
             TimelineClip(
@@ -60,7 +82,23 @@ data class EditorProject(
                 sourceOutMs = asset.durationMs,
             )
         }
-        return copy(assets = assets + newAssets, clips = clips + newClips)
+        val updatedClips = clips.toMutableList().apply {
+            addAll(atIndex.coerceIn(0, size), newClips)
+        }
+        return copy(assets = assets + newAssets, clips = updatedClips)
+    }
+
+    /** Removes [clipId] from the timeline; assets stay so undo can restore the clip. */
+    fun deleteClip(clipId: String): EditorProject {
+        val remaining = clips.filterNot { it.id == clipId }
+        return if (remaining.size == clips.size) this else copy(clips = remaining)
+    }
+
+    /** Drops asset entries no clip references; only safe when undo history is empty. */
+    fun pruneUnusedAssets(): EditorProject {
+        val usedIds = clips.mapTo(HashSet()) { it.assetId }
+        val kept = assets.filter { it.id in usedIds }
+        return if (kept.size == assets.size) this else copy(assets = kept)
     }
 
     fun trimStart(clipId: String, requestedInMs: Long): EditorProject =
@@ -156,6 +194,76 @@ fun clampTrimEnd(clip: TimelineClip, requestedOutMs: Long, sourceDurationMs: Lon
     val minDuration = minOf(MIN_CLIP_DURATION_MS, sourceDurationMs)
     val minOut = (clip.sourceInMs + minDuration).coerceIn(0L, sourceDurationMs)
     return clip.copy(sourceOutMs = requestedOutMs.coerceIn(minOut, sourceDurationMs))
+}
+
+fun List<TimelineClip>.clipStartMsAt(index: Int): Long {
+    var start = 0L
+    for (i in 0 until index.coerceIn(0, size)) start += this[i].durationMs
+    return start
+}
+
+/**
+ * Index where a newly imported clip belongs for [playheadMs]: before the clip
+ * when the playhead sits exactly on its start, otherwise after the clip under
+ * (or ending at) the playhead.
+ */
+fun List<TimelineClip>.insertionIndexAtCursor(playheadMs: Long): Int {
+    if (isEmpty()) return 0
+    val location = locateAt(playheadMs) ?: return size
+    return if (location.localMs == 0L) location.index else location.index + 1
+}
+
+/** Start of the clip before [activeIndex], or null at the first clip/empty timeline. */
+fun prevClipStart(clips: List<TimelineClip>, activeIndex: Int): Long? {
+    if (clips.isEmpty()) return null
+    val index = activeIndex.coerceIn(0, clips.lastIndex)
+    if (index == 0) return null
+    return clips.clipStartMsAt(index - 1)
+}
+
+/** Start of the clip after [activeIndex], or null at the last clip/empty timeline. */
+fun nextClipStart(clips: List<TimelineClip>, activeIndex: Int): Long? {
+    if (clips.isEmpty()) return null
+    val index = activeIndex.coerceIn(0, clips.lastIndex)
+    if (index == clips.lastIndex) return null
+    return clips.clipStartMsAt(index + 1)
+}
+
+data class SplitClipResult(
+    val clips: List<TimelineClip>,
+    val leftClipId: String,
+    val rightClipId: String,
+)
+
+/**
+ * Splits [clipId] at the project-global [playheadMs], keeping the trimmed
+ * source range contiguous. Returns null when the cut is outside the clip or
+ * closer than [minDurationMs] to either clip edge.
+ */
+fun List<TimelineClip>.splitClipAt(
+    clipId: String,
+    playheadMs: Long,
+    minDurationMs: Long = MIN_SPLIT_DURATION_MS,
+): SplitClipResult? {
+    require(minDurationMs >= 0L) { "Minimum split duration cannot be negative" }
+    val index = indexOfFirst { it.id == clipId }
+    if (index < 0) return null
+    val clip = this[index]
+    val localMs = playheadMs - clipStartMsAt(index)
+    if (localMs < minDurationMs || clip.durationMs - localMs < minDurationMs) return null
+    val splitSourceMs = clip.sourceInMs + localMs
+    var rightId = "${clip.id}-split"
+    var suffix = 2
+    while (any { it.id == rightId }) {
+        rightId = "${clip.id}-split-${suffix++}"
+    }
+    val left = clip.copy(sourceOutMs = splitSourceMs)
+    val right = clip.copy(id = rightId, sourceInMs = splitSourceMs)
+    val updated = toMutableList().apply {
+        set(index, left)
+        add(index + 1, right)
+    }
+    return SplitClipResult(updated, leftClipId = left.id, rightClipId = right.id)
 }
 
 /** Live trim while a handle is being dragged; only the matching clip changes. */

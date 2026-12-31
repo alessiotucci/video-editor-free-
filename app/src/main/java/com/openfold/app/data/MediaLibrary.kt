@@ -24,8 +24,9 @@ class MediaLibrary(context: Context) {
     fun recoverProject(): EditorProject {
         val stored = readProject()
         if (stored != null) {
-            cleanupOrphans(stored.assets.mapTo(HashSet()) { it.id })
-            return stored
+            val pruned = stored.pruneUnusedAssets()
+            cleanupOrphans(pruned.assets.mapTo(HashSet()) { it.id })
+            return pruned
         }
         if (projectFile.exists()) {
             // The manifest exists but is unreadable: keep media files untouched.

@@ -17,6 +17,8 @@ import com.openfold.app.data.ImportPhase
 import com.openfold.app.data.ImportProgress
 import com.openfold.app.data.MediaAsset
 import com.openfold.app.data.MediaExporter
+import com.openfold.app.data.SplitClipResult
+import com.openfold.app.data.splitClipAt
 import com.openfold.app.data.exportFailureMessage
 import com.openfold.app.data.exportFailureTitle
 import com.openfold.app.data.exportValidationMessage
@@ -112,10 +114,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     /**
      * Imports [uris] strictly in the order returned by the photo picker and
-     * appends one clip per video. The batch is all-or-nothing: if any item
-     * fails, staged files are removed and the current project stays unchanged.
+     * inserts one clip per video at [insertIndex] (default: end). The batch is
+     * all-or-nothing: if any item fails, staged files are removed and the
+     * current project stays unchanged.
      */
-    fun importVideos(uris: List<Uri>) {
+    fun importVideos(uris: List<Uri>, insertIndex: Int? = null) {
         if (uris.isEmpty() || _uiState.value.import is ImportState.Active) return
         importJob?.cancel()
         _uiState.update { state ->
@@ -145,7 +148,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     staged += asset
                 }
                 withContext(NonCancellable) {
-                    committed = commitImport(staged)
+                    committed = commitImport(staged, insertIndex)
                 }
             } catch (e: CancellationException) {
                 if (!committed) {
@@ -187,9 +190,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private suspend fun commitImport(staged: List<MediaAsset>): Boolean {
+    private suspend fun commitImport(staged: List<MediaAsset>, insertIndex: Int?): Boolean {
         val clipIds = staged.map { UUID.randomUUID().toString() }
-        val updated = (_uiState.value.project ?: EditorProject()).appendImported(staged, clipIds)
+        val current = _uiState.value.project ?: EditorProject()
+        val updated = current
+            .insertImported(staged, clipIds, insertIndex ?: current.clips.size)
+            .pruneUnusedAssets()
         try {
             saveMutex.withLock {
                 withContext(Dispatchers.IO) { app.library.saveProject(updated) }
@@ -243,7 +249,29 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         applyEdit { project -> project.moveClip(fromIndex, toIndex) }
     }
 
-    /** Reverts the last trim or reorder and returns the restored project. */
+    fun deleteClip(clipId: String) {
+        applyEdit { project -> project.deleteClip(clipId) }
+    }
+
+    /** Splits one clip as a single undoable edit and returns the new clip ids. */
+    fun splitClip(clipId: String, playheadMs: Long): SplitClipResult? {
+        val current = _uiState.value.project ?: return null
+        val result = current.clips.splitClipAt(clipId, playheadMs) ?: return null
+        val updated = current.copy(clips = result.clips)
+        if (updated == current) return null
+        history.record(current)
+        _uiState.update { state ->
+            state.copy(
+                project = updated,
+                canUndo = history.canUndo,
+                canRedo = history.canRedo,
+            )
+        }
+        persist(updated)
+        return result
+    }
+
+    /** Reverts the last edit and returns the restored project. */
     fun undo(): EditorProject? {
         val current = _uiState.value.project ?: return null
         val restored = history.undo(current) ?: return null
@@ -251,7 +279,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         return restored
     }
 
-    /** Reapplies the last undone trim or reorder and returns the restored project. */
+    /** Reapplies the last undone edit and returns the restored project. */
     fun redo(): EditorProject? {
         val current = _uiState.value.project ?: return null
         val restored = history.redo(current) ?: return null

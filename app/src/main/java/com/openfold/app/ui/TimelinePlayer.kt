@@ -91,7 +91,6 @@ class TimelinePlayer(context: Context) {
             val pending = pendingRender ?: return
             val clip = clips.getOrNull(pending.clipIndex)
             val ok = clip != null && isFrameForTarget(lastRenderedPtsUs, pending, clip)
-            android.util.Log.d("OpenFoldScrub", "firstFrame ptsUs=$lastRenderedPtsUs pendingLocal=${pending.localMs} sourceIn=${clip?.sourceInMs} plausible=$ok")
             if (ok) {
                 completeRender(pending)
             } else {

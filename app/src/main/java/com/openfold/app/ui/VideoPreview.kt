@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -30,6 +32,7 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -202,8 +205,8 @@ fun FullscreenPreview(
 }
 
 /**
- * Row directly below the preview: play/pause, real undo/redo, current position
- * and total duration, plus the clip under the playhead for context.
+ * Row directly below the preview: fullscreen on the left, play/pause centred,
+ * labelled undo/redo on the right, with time and clip context underneath.
  */
 @Composable
 fun TransportRow(
@@ -216,70 +219,112 @@ fun TransportRow(
     onTogglePlay: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
+    onEnterFullscreen: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val atEnd = totalDurationMs > 0L && playheadMs >= totalDurationMs
-    Row(
+    Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(start = 8.dp, end = 16.dp, top = 2.dp, bottom = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 4.dp),
     ) {
-        FilledTonalIconButton(
-            onClick = onTogglePlay,
-            enabled = player.isReady && player.playbackError == null,
-            modifier = Modifier
-                .size(48.dp)
-                .semantics { contentDescription = transportLabel(player, atEnd) },
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                imageVector = transportIcon(player, atEnd),
-                contentDescription = null,
-                modifier = Modifier.size(24.dp),
-            )
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                FilledTonalIconButton(
+                    onClick = onEnterFullscreen,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .semantics { contentDescription = "Enter fullscreen" },
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Fullscreen,
+                        contentDescription = null,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
+            }
+            FilledTonalIconButton(
+                onClick = onTogglePlay,
+                enabled = player.isReady && player.playbackError == null,
+                modifier = Modifier
+                    .size(48.dp)
+                    .semantics { contentDescription = transportLabel(player, atEnd) },
+            ) {
+                Icon(
+                    imageVector = transportIcon(player, atEnd),
+                    contentDescription = null,
+                    modifier = Modifier.size(24.dp),
+                )
+            }
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = onUndo,
+                        enabled = canUndo,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .semantics { contentDescription = "Undo" },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Undo,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        Text(
+                            text = "Undo",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                        )
+                    }
+                    TextButton(
+                        onClick = onRedo,
+                        enabled = canRedo,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .semantics { contentDescription = "Redo" },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Redo,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        Text(
+                            text = "Redo",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
         }
-        Spacer(Modifier.width(4.dp))
-        IconButton(
-            onClick = onUndo,
-            enabled = canUndo,
+        Row(
             modifier = Modifier
-                .size(48.dp)
-                .semantics { contentDescription = "Undo" },
+                .fillMaxWidth()
+                .padding(top = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.Undo,
-                contentDescription = null,
-                modifier = Modifier.size(24.dp),
-            )
-        }
-        IconButton(
-            onClick = onRedo,
-            enabled = canRedo,
-            modifier = Modifier
-                .size(48.dp)
-                .semantics { contentDescription = "Redo" },
-        ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.Redo,
-                contentDescription = null,
-                modifier = Modifier.size(24.dp),
-            )
-        }
-        Spacer(Modifier.width(6.dp))
-        Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = "${formatClock(playheadMs)} / ${formatClock(totalDurationMs)}",
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
+            Spacer(Modifier.width(12.dp))
             Text(
                 text = infoLine,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.End,
+                modifier = Modifier.weight(1f),
             )
         }
     }

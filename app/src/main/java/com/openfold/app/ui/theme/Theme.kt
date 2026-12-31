@@ -4,9 +4,21 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import com.openfold.app.data.TrackType
+
+/** Per-track accent tokens; only VIDEO has editable items today. */
+val VideoTrackAccent = Color(0xFFD4F65A)
+val AudioTrackAccent = Color(0xFF26C6DA)
+val TextTrackAccent = Color(0xFFF59E0B)
+
+fun trackAccentColor(track: TrackType): Color = when (track) {
+    TrackType.VIDEO -> VideoTrackAccent
+    TrackType.AUDIO -> AudioTrackAccent
+    TrackType.TEXT -> TextTrackAccent
+}
 
 private val OpenFoldColors = darkColorScheme(
-    primary = Color(0xFFD4F65A),
+    primary = VideoTrackAccent,
     onPrimary = Color(0xFF1B2400),
     primaryContainer = Color(0xFF33400A),
     onPrimaryContainer = Color(0xFFE4FF9A),

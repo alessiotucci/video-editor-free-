@@ -33,6 +33,13 @@ fun formatDurationCompact(durationMs: Long): String {
     return if (seconds < 60.0) String.format(Locale.US, "%.1fs", seconds) else formatClock(durationMs)
 }
 
+fun formatSignedSeconds(deltaMs: Long): String {
+    if (deltaMs == 0L) return "0.0s"
+    val seconds = kotlin.math.abs(deltaMs) / 1000.0
+    val sign = if (deltaMs > 0L) "+" else "-"
+    return String.format(Locale.US, "%s%.1fs", sign, seconds)
+}
+
 fun formatFileSize(bytes: Long): String {
     if (bytes < 1024L) return "$bytes B"
     val kilobytes = bytes / 1024.0

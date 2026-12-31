@@ -174,9 +174,7 @@ class ScrubFrameLoader {
                     }
                 }
 
-                val startedAt = android.os.SystemClock.elapsedRealtime()
                 val bitmap = decode(next)
-                android.util.Log.d("OpenFoldScrub", "decode interactive=${next.interactive} time=${next.timeMs} ok=${bitmap != null} ms=${android.os.SystemClock.elapsedRealtime() - startedAt}")
                 if (bitmap != null) {
                     synchronized(lock) {
                         if (!closed) {

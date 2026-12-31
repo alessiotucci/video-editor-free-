@@ -63,6 +63,78 @@ class TimelineTest {
     }
 
     @Test
+    fun insertImportedInsertsAtCursorIndexWithoutChangingExistingClips() {
+        val original = project(1_000L, 2_000L, 3_000L)
+            .trimStart("clip-asset-1", 500L)
+        val added = listOf(asset("new-a", 4_000L), asset("new-b", 5_000L))
+        val inserted = original.insertImported(
+            newAssets = added,
+            clipIds = listOf("clip-new-a", "clip-new-b"),
+            atIndex = 2,
+        )
+
+        assertEquals(
+            listOf(
+                "clip-asset-0",
+                "clip-asset-1",
+                "clip-new-a",
+                "clip-new-b",
+                "clip-asset-2",
+            ),
+            inserted.clips.map { it.id },
+        )
+        assertEquals(original.clips[0], inserted.clips[0])
+        assertEquals(original.clips[1], inserted.clips[1])
+        assertEquals(original.clips[2], inserted.clips[4])
+        assertEquals(listOf(4_000L, 5_000L), inserted.clips.subList(2, 4).map { it.durationMs })
+        assertEquals(original.assets + added, inserted.assets)
+
+        val atStart = original.insertImported(listOf(added[0]), listOf("clip-new-a"), -5)
+        assertEquals("clip-new-a", atStart.clips.first().id)
+        val atEnd = original.insertImported(listOf(added[0]), listOf("clip-new-a"), 99)
+        assertEquals("clip-new-a", atEnd.clips.last().id)
+    }
+
+    @Test
+    fun insertionIndexAtCursorInsertsBeforeClipOnlyAtExactStart() {
+        assertNull(EditorProject().locate(0L))
+        assertEquals(0, emptyList<TimelineClip>().insertionIndexAtCursor(500L))
+
+        val clips = project(1_000L, 2_000L, 3_000L).clips
+        assertEquals(0, clips.insertionIndexAtCursor(-500L))
+        assertEquals(0, clips.insertionIndexAtCursor(0L))
+        assertEquals(1, clips.insertionIndexAtCursor(500L))
+        assertEquals(1, clips.insertionIndexAtCursor(1_000L))
+        assertEquals(2, clips.insertionIndexAtCursor(2_500L))
+        assertEquals(2, clips.insertionIndexAtCursor(3_000L))
+        assertEquals(3, clips.insertionIndexAtCursor(4_500L))
+        assertEquals(3, clips.insertionIndexAtCursor(6_000L))
+        assertEquals(3, clips.insertionIndexAtCursor(9_000L))
+    }
+
+    @Test
+    fun deleteClipRemovesOnlyTargetAndKeepsAssetsForUndo() {
+        val original = project(1_000L, 2_000L, 3_000L)
+            .trimStart("clip-asset-1", 500L)
+        val deleted = original.deleteClip("clip-asset-1")
+
+        assertEquals(listOf("clip-asset-0", "clip-asset-2"), deleted.clips.map { it.id })
+        assertEquals(original.clips[0], deleted.clips[0])
+        assertEquals(original.clips[2], deleted.clips[1])
+        assertEquals(4_000L, deleted.totalDurationMs)
+        assertEquals(original.assets, deleted.assets)
+        assertSame(original, original.deleteClip("missing"))
+
+        val pruned = deleted.pruneUnusedAssets()
+        assertEquals(listOf("asset-0", "asset-2"), pruned.assets.map { it.id })
+        assertEquals(deleted.clips, pruned.clips)
+
+        val emptied = project(1_000L).deleteClip("clip-asset-0")
+        assertTrue(emptied.clips.isEmpty())
+        assertTrue(emptied.pruneUnusedAssets().assets.isEmpty())
+    }
+
+    @Test
     fun locateMapsBoundariesAndClampsToProject() {
         val project = project(1_000L, 2_000L, 500L)
 
@@ -209,6 +281,106 @@ class TimelineTest {
         assertSame(original, original.moveClip(-1, 1))
         assertSame(original, original.moveClip(0, 3))
         assertNotNull(original.locate(0L))
+    }
+
+    @Test
+    fun splitClipAtMiddlePreservesDurationSourceAndContiguousTrims() {
+        val original = project(10_000L, 4_000L, 6_000L)
+        val target = original.clips[1]
+        val result = original.clips.splitClipAt(target.id, playheadMs = 12_000L)
+        assertNotNull(result)
+        val split = result!!
+
+        assertEquals(4, split.clips.size)
+        assertEquals(original.totalDurationMs, split.clips.sumOf { it.durationMs })
+        assertEquals(target.id, split.leftClipId)
+        assertTrue(split.rightClipId != target.id)
+
+        val left = split.clips[1]
+        val right = split.clips[2]
+        assertEquals(target.id, left.id)
+        assertEquals(split.rightClipId, right.id)
+        assertEquals(target.assetId, left.assetId)
+        assertEquals(target.assetId, right.assetId)
+        assertEquals(target.sourceInMs, left.sourceInMs)
+        assertEquals(2_000L, left.sourceOutMs)
+        assertEquals(2_000L, right.sourceInMs)
+        assertEquals(target.sourceOutMs, right.sourceOutMs)
+        assertEquals(left.sourceOutMs, right.sourceInMs)
+        assertEquals(target.durationMs, left.durationMs + right.durationMs)
+        assertEquals(original.clips[0], split.clips[0])
+        assertEquals(original.clips[2], split.clips[3])
+    }
+
+    @Test
+    fun splitClipAtRejectsOutsidePlayheadAndShortEdges() {
+        val original = project(5_000L)
+        val clipId = "clip-asset-0"
+
+        assertNull(original.clips.splitClipAt("missing", 1_000L))
+        assertNull(original.clips.splitClipAt(clipId, -1L))
+        assertNull(original.clips.splitClipAt(clipId, 0L))
+        assertNull(original.clips.splitClipAt(clipId, 299L))
+        assertNull(original.clips.splitClipAt(clipId, 4_701L))
+        assertNull(original.clips.splitClipAt(clipId, 5_000L))
+        assertNull(original.clips.splitClipAt(clipId, 5_001L))
+        assertNotNull(original.clips.splitClipAt(clipId, 300L))
+        assertNotNull(original.clips.splitClipAt(clipId, 4_700L))
+
+        val multi = project(2_000L, 3_000L)
+        // Inside the project but outside the selected second clip.
+        assertNull(multi.clips.splitClipAt("clip-asset-1", 1_000L))
+        assertNull(multi.clips.splitClipAt("clip-asset-1", 5_001L))
+    }
+
+    @Test
+    fun splitClipAtUsesTrimmedWindowForLocalPosition() {
+        val trimmed = project(2_000L, 10_000L)
+            .trimStart("clip-asset-1", 1_000L)
+            .trimEnd("clip-asset-1", 5_000L)
+        val clip = trimmed.clips[1]
+        assertEquals(1_000L, clip.sourceInMs)
+        assertEquals(5_000L, clip.sourceOutMs)
+        assertEquals(4_000L, clip.durationMs)
+
+        val result = trimmed.clips.splitClipAt("clip-asset-1", playheadMs = 3_500L)
+        assertNotNull(result)
+        val left = result!!.clips[1]
+        val right = result.clips[2]
+        assertEquals(1_000L, left.sourceInMs)
+        assertEquals(2_500L, left.sourceOutMs)
+        assertEquals(2_500L, right.sourceInMs)
+        assertEquals(5_000L, right.sourceOutMs)
+        assertEquals(clip.assetId, right.assetId)
+        assertEquals(trimmed.totalDurationMs, result.clips.sumOf { it.durationMs })
+
+        assertNull(trimmed.clips.splitClipAt("clip-asset-1", 2_299L))
+        assertNull(trimmed.clips.splitClipAt("clip-asset-1", 5_701L))
+        assertNotNull(trimmed.clips.splitClipAt("clip-asset-1", 2_300L))
+        assertNotNull(trimmed.clips.splitClipAt("clip-asset-1", 5_700L))
+    }
+
+    @Test
+    fun prevAndNextClipStartClampAtEdgesAndHandleEmptyOrSingleClip() {
+        assertNull(prevClipStart(emptyList(), 0))
+        assertNull(nextClipStart(emptyList(), 0))
+
+        val single = project(4_000L).clips
+        assertNull(prevClipStart(single, 0))
+        assertNull(prevClipStart(single, 5))
+        assertNull(nextClipStart(single, 0))
+        assertNull(nextClipStart(single, -2))
+
+        val clips = project(1_000L, 2_000L, 3_000L).clips
+        assertNull(prevClipStart(clips, 0))
+        assertEquals(0L, prevClipStart(clips, 1))
+        assertEquals(1_000L, prevClipStart(clips, 2))
+        assertEquals(1_000L, prevClipStart(clips, 99))
+        assertEquals(1_000L, nextClipStart(clips, 0))
+        assertEquals(3_000L, nextClipStart(clips, 1))
+        assertNull(nextClipStart(clips, 2))
+        assertEquals(1_000L, nextClipStart(clips, -5))
+        assertNull(nextClipStart(clips, 99))
     }
 
     @Test

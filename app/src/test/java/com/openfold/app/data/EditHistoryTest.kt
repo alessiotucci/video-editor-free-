@@ -100,6 +100,50 @@ class EditHistoryTest {
     }
 
     @Test
+    fun splitIsOneUndoableEditAndRedoRestoresExactClips() {
+        val initial = project(10_000L, 5_000L)
+        val session = Session(initial)
+        val result = initial.clips.splitClipAt("clip-asset-0", 4_000L)!!
+
+        assertTrue(session.apply { it.copy(clips = result.clips) })
+        val split = session.project
+        assertEquals(3, split.clips.size)
+        assertEquals(15_000L, split.totalDurationMs)
+
+        assertTrue(session.undo())
+        assertEquals(initial, session.project)
+        assertFalse(session.canUndo)
+        assertTrue(session.canRedo)
+
+        assertTrue(session.redo())
+        assertEquals(split, session.project)
+        assertEquals(result.rightClipId, session.project.clips[1].id)
+        assertFalse(session.canRedo)
+    }
+
+    @Test
+    fun deleteIsOneUndoableEditAndRedoRemovesExactClip() {
+        val initial = project(4_000L, 5_000L, 6_000L)
+            .trimStart("clip-asset-0", 500L)
+        val session = Session(initial)
+
+        assertTrue(session.apply { it.deleteClip("clip-asset-1") })
+        val deleted = session.project
+        assertEquals(listOf("clip-asset-0", "clip-asset-2"), deleted.clips.map { it.id })
+        assertEquals(initial.assets, deleted.assets)
+        assertFalse(session.apply { it.deleteClip("missing") })
+
+        assertTrue(session.undo())
+        assertEquals(initial, session.project)
+        assertFalse(session.canUndo)
+        assertTrue(session.canRedo)
+
+        assertTrue(session.redo())
+        assertEquals(deleted, session.project)
+        assertFalse(session.canRedo)
+    }
+
+    @Test
     fun newEditAfterUndoDropsTheRedoBranch() {
         val initial = project(10_000L, 5_000L)
         val session = Session(initial)

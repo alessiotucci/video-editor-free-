@@ -4,6 +4,12 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,13 +33,15 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.ContentCut
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
@@ -60,7 +68,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -77,12 +87,21 @@ import com.openfold.app.data.ExportQuality
 import com.openfold.app.data.ImportPhase
 import com.openfold.app.data.ImportProgress
 import com.openfold.app.data.MediaAsset
+import com.openfold.app.data.SelectedItem
+import com.openfold.app.data.SplitClipResult
+import com.openfold.app.data.SplitFlashState
 import com.openfold.app.data.TimelineClip
+import com.openfold.app.data.TrackType
 import com.openfold.app.data.TrimPreview
 import com.openfold.app.data.applyTrimPreview
 import com.openfold.app.data.deviceExportQualities
+import com.openfold.app.data.insertionIndexAtCursor
 import com.openfold.app.data.locateAt
+import com.openfold.app.data.nextClipStart
+import com.openfold.app.data.prevClipStart
+import com.openfold.app.data.splitClipAt
 import com.openfold.app.ui.theme.OpenFoldTheme
+import com.openfold.app.ui.theme.trackAccentColor
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -97,11 +116,12 @@ private const val MAX_PICK_ITEMS = 20
 @Composable
 fun OpenFoldApp(viewModel: EditorViewModel = viewModel()) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    var pendingInsertIndex by rememberSaveable { mutableStateOf<Int?>(null) }
     val picker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(MAX_PICK_ITEMS),
     ) { uris ->
         // Keep the picker's returned order exactly; never sort the selection.
-        if (uris.isNotEmpty()) viewModel.importVideos(uris)
+        if (uris.isNotEmpty()) viewModel.importVideos(uris, pendingInsertIndex)
     }
     val pickVideos: () -> Unit = {
         picker.launch(
@@ -142,7 +162,7 @@ fun OpenFoldApp(viewModel: EditorViewModel = viewModel()) {
 
                     state.isRestoring -> RestoringScreen()
 
-                    project == null -> EmptyScreen(onPick = pickVideos)
+                    project == null || project.clips.isEmpty() -> EmptyScreen(onPick = pickVideos)
 
                     else -> EditorScreen(
                         project = project,
@@ -156,7 +176,12 @@ fun OpenFoldApp(viewModel: EditorViewModel = viewModel()) {
                         onDismissExport = viewModel::dismissExportResult,
                         onTrimClip = viewModel::trimClip,
                         onReorderClip = viewModel::reorderClip,
-                        onAddClips = pickVideos,
+                        onSplitClip = viewModel::splitClip,
+                        onDeleteClip = viewModel::deleteClip,
+                        onAddClips = { insertIndex ->
+                            pendingInsertIndex = insertIndex
+                            pickVideos()
+                        },
                         onUndo = viewModel::undo,
                         onRedo = viewModel::redo,
                     )
@@ -456,18 +481,25 @@ private fun EditorScreen(
     onDismissExport: () -> Unit,
     onTrimClip: (String, Long, Long) -> Unit,
     onReorderClip: (Int, Int) -> Unit,
-    onAddClips: () -> Unit,
+    onSplitClip: (String, Long) -> SplitClipResult?,
+    onDeleteClip: (String) -> Unit,
+    onAddClips: (Int) -> Unit,
     onUndo: () -> EditorProject?,
     onRedo: () -> EditorProject?,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val haptics = LocalHapticFeedback.current
     val player = remember { TimelinePlayer(context) }
 
     val clips = project.clips
 
     var playheadMs by remember { mutableLongStateOf(0L) }
+    var selectedClipId by rememberSaveable { mutableStateOf<String?>(null) }
     var trimPreview by remember { mutableStateOf<TrimPreview?>(null) }
+    var reorderFeedback by remember { mutableStateOf<ReorderFeedback?>(null) }
+    var splitFlash by remember { mutableStateOf<SplitFlashState?>(null) }
+    var splitTriggerId by remember { mutableLongStateOf(0L) }
     var fullscreen by rememberSaveable { mutableStateOf(false) }
     var proxyFrame by remember { mutableStateOf<ImageBitmap?>(null) }
     var proxyClipId by remember { mutableStateOf<String?>(null) }
@@ -508,6 +540,10 @@ private fun EditorScreen(
                 trimPreview = null
             }
         }
+        val selectedId = selectedClipId
+        if (selectedId != null && clips.none { it.id == selectedId }) {
+            selectedClipId = null
+        }
     }
 
     val displayClips = remember(clips, effectiveTrimPreview) {
@@ -516,8 +552,7 @@ private fun EditorScreen(
     val displayTotalMs = remember(displayClips) { displayClips.sumOf { it.durationMs } }
     val shownPlayheadMs = playheadMs.coerceIn(0L, displayTotalMs)
     val isTrimming = effectiveTrimPreview != null
-    // One shared derivation for the active clip: both labels, the selected
-    // outline/trim handles and the toolbar all read this object.
+    // The playhead drives the preview, transport time and transport clip label.
     val active = remember(displayClips, shownPlayheadMs, project.assets) {
         val location = displayClips.locateAt(shownPlayheadMs)
         val index = location?.index ?: 0
@@ -530,7 +565,29 @@ private fun EditorScreen(
             localMs = location?.localMs ?: 0L,
         )
     }
-    val displaySelectedClip = active.clip
+    // Selection is independent of the playhead: tapping a clip selects it without
+    // moving the preview; tapping it again or the background clears selection.
+    val selectedClipIdResolved = selectedClipId?.takeIf { id -> clips.any { it.id == id } }
+    val selectedTarget = selectedClipIdResolved?.let { SelectedItem(it, TrackType.VIDEO) }
+    val selectedIndex = selectedTarget?.let { target ->
+        displayClips.indexOfFirst { it.id == target.id }.takeIf { it >= 0 }
+    }
+    val displaySelectedClip = selectedIndex?.let { displayClips[it] }
+    val selectedAsset = displaySelectedClip?.let { project.assetFor(it) }
+    val activePlayheadClipIndex = active.index
+    val focusIndex = selectedIndex ?: activePlayheadClipIndex
+    val focusClip = displayClips.getOrNull(focusIndex) ?: displayClips.first()
+    val trimDeltaMs = effectiveTrimPreview?.let { preview ->
+        clips.firstOrNull { it.id == preview.clipId }?.let { committed ->
+            (preview.sourceOutMs - preview.sourceInMs) - committed.durationMs
+        }
+    }
+    val reorderStatus = reorderFeedback?.let { feedback ->
+        "${feedback.clipIndex + 1}/${clips.size} · ${if (feedback.dragging) "Drag" else "Hold"}"
+    }
+    val statusText = reorderStatus
+        ?: trimDeltaMs?.let { "Trimming · ${formatSignedSeconds(it)}" }
+        ?: "Clip ${focusIndex + 1} of ${clips.size} · ${formatDurationCompact(focusClip.durationMs)}"
 
     fun cancelScrubSession() {
         scrubSession.generation++
@@ -603,7 +660,6 @@ private fun EditorScreen(
         scrubSession.job = scope.launch {
             if (delayMs > 0L) delay(delayMs)
             if (generation != scrubSession.generation) return@launch
-            val startedAt = android.os.SystemClock.elapsedRealtime()
             val serial = player.seekTo(snapshot, targetMs)
             var confirmed = false
             if (serial > 0L) {
@@ -612,7 +668,6 @@ private fun EditorScreen(
                     true
                 } ?: false
             }
-            android.util.Log.d("OpenFoldScrub", "settle target=$targetMs delay=$delayMs serial=$serial confirmed=$confirmed elapsed=${android.os.SystemClock.elapsedRealtime() - startedAt}")
             if (generation == scrubSession.generation) {
                 scrubSession.job = null
                 scrubActive = false
@@ -641,7 +696,9 @@ private fun EditorScreen(
 
     LaunchedEffect(project) {
         cancelScrubSession()
-        player.load(project, context.filesDir, playheadMs.coerceIn(0L, project.totalDurationMs))
+        val clamped = playheadMs.coerceIn(0L, project.totalDurationMs)
+        if (clamped != playheadMs) playheadMs = clamped
+        player.load(project, context.filesDir, clamped)
     }
 
     // Decode the first/last frame of every clip ahead of time so crossing a clip
@@ -681,16 +738,9 @@ private fun EditorScreen(
     }
 
     val selectClip: (String) -> Unit = { clipId ->
-        val snapshot = project
-        val index = snapshot.clips.indexOfFirst { it.id == clipId }
-        if (index >= 0) {
+        if (project.clips.any { it.id == clipId }) {
+            selectedClipId = if (selectedClipIdResolved == clipId) null else clipId
             if (player.exoPlayer.playWhenReady) player.pause()
-            val start = snapshot.clipStartMs(index)
-            scrubActive = true
-            playheadMs = start
-            scrubSession.targetMs = start
-            val generation = updateProxy(snapshot, start)
-            launchSettle(snapshot, start, generation, 0L)
         }
     }
 
@@ -723,11 +773,6 @@ private fun EditorScreen(
             cancelScrubSession()
             player.pause()
             trimPreview = null
-            val movedId = project.clips.getOrNull(fromIndex)?.id
-            if (movedId != null) {
-                val newIndex = updated.clips.indexOfFirst { it.id == movedId }
-                if (newIndex >= 0) playheadMs = updated.clipStartMs(newIndex)
-            }
             onReorderClip(fromIndex, toIndex)
         }
     }
@@ -738,8 +783,6 @@ private fun EditorScreen(
             val updated = project.trimClip(preview.clipId, preview.sourceInMs, preview.sourceOutMs)
             if (updated != project) {
                 cancelScrubSession()
-                val index = updated.clips.indexOfFirst { it.id == preview.clipId }
-                if (index >= 0) playheadMs = updated.clipStartMs(index)
                 player.pause()
                 onTrimClip(preview.clipId, preview.sourceInMs, preview.sourceOutMs)
             } else {
@@ -748,35 +791,55 @@ private fun EditorScreen(
         }
     }
 
-    val resetTrim: () -> Unit = {
-        val clip = active.clip
-        val asset = active.asset
-        val updated = project.trimClip(clip.id, 0L, asset.durationMs)
-        if (updated != project) {
+    val prevStartMs = prevClipStart(displayClips, activePlayheadClipIndex)
+    val nextStartMs = nextClipStart(displayClips, activePlayheadClipIndex)
+    val skimTo: (Long) -> Unit = { targetMs ->
+        scrubTo(targetMs)
+        scrubEnd()
+    }
+    val splitCandidate = selectedTarget?.let { target ->
+        if (isTrimming) null else displayClips.splitClipAt(target.id, shownPlayheadMs)
+    }
+    val splitSelectedClip: () -> Unit = {
+        val target = selectedTarget
+        if (target != null && splitCandidate != null) {
             cancelScrubSession()
             player.pause()
             trimPreview = null
-            val index = updated.clips.indexOfFirst { it.id == clip.id }
-            if (index >= 0) playheadMs = updated.clipStartMs(index)
-            onTrimClip(clip.id, 0L, asset.durationMs)
+            val committed = onSplitClip(target.id, shownPlayheadMs)
+            if (committed != null) {
+                selectedClipId = committed.rightClipId
+                splitTriggerId += 1L
+                splitFlash = SplitFlashState(
+                    leftClipId = committed.leftClipId,
+                    rightClipId = committed.rightClipId,
+                    triggerId = splitTriggerId,
+                )
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+        }
+    }
+    val deleteSelectedClip: () -> Unit = {
+        val clipId = selectedClipIdResolved
+        if (clipId != null) {
+            cancelScrubSession()
+            player.pause()
+            trimPreview = null
+            splitFlash = null
+            selectedClipId = null
+            onDeleteClip(clipId)
         }
     }
 
-    // Undo/redo restore a real project snapshot; keep the active clip under the
-    // playhead so trim handles, labels and the preview stay in agreement.
-    val activeClipId = active.clip.id
+    // Undo/redo restore a project snapshot and keep the playhead where it is
+    // (clamped to the restored duration); only explicit seeks move it.
     val undoEdit: () -> Unit = {
         cancelScrubSession()
         player.pause()
         trimPreview = null
         val restored = onUndo()
         if (restored != null) {
-            val index = restored.clips.indexOfFirst { it.id == activeClipId }
-            playheadMs = if (index >= 0) {
-                restored.clipStartMs(index)
-            } else {
-                playheadMs.coerceIn(0L, restored.totalDurationMs)
-            }
+            playheadMs = playheadMs.coerceIn(0L, restored.totalDurationMs)
         }
     }
     val redoEdit: () -> Unit = {
@@ -785,12 +848,7 @@ private fun EditorScreen(
         trimPreview = null
         val restored = onRedo()
         if (restored != null) {
-            val index = restored.clips.indexOfFirst { it.id == activeClipId }
-            playheadMs = if (index >= 0) {
-                restored.clipStartMs(index)
-            } else {
-                playheadMs.coerceIn(0L, restored.totalDurationMs)
-            }
+            playheadMs = playheadMs.coerceIn(0L, restored.totalDurationMs)
         }
     }
 
@@ -815,35 +873,13 @@ private fun EditorScreen(
                 )
             }
 
-            Box(
+            PreviewSurface(
+                player = player,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-            ) {
-                PreviewSurface(
-                    player = player,
-                    modifier = Modifier.fillMaxSize(),
-                    proxyFrame = proxyFrame,
-                )
-                FilledTonalIconButton(
-                    onClick = { fullscreen = true },
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(10.dp)
-                        .size(48.dp)
-                        .semantics { contentDescription = "Enter fullscreen" },
-                    colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = Color(0x99000000),
-                        contentColor = Color.White,
-                    ),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Fullscreen,
-                        contentDescription = null,
-                        modifier = Modifier.size(24.dp),
-                    )
-                }
-            }
+                proxyFrame = proxyFrame,
+            )
 
             TransportRow(
                 player = player,
@@ -851,29 +887,35 @@ private fun EditorScreen(
                 totalDurationMs = displayTotalMs,
                 canUndo = canUndo,
                 canRedo = canRedo,
-                infoLine = "Clip ${active.index + 1} of ${clips.size} · ${active.asset.displayName}",
+                infoLine = "Clip ${active.index + 1} of ${clips.size}",
                 onTogglePlay = { player.togglePlay(project, shownPlayheadMs) },
                 onUndo = undoEdit,
                 onRedo = redoEdit,
+                onEnterFullscreen = { fullscreen = true },
             )
 
             TimelineView(
                 project = project,
                 filesDir = context.filesDir,
                 displayClips = displayClips,
-                selectedClipId = active.clip.id,
+                selectedClipId = selectedClipIdResolved,
+                activePlayheadClipIndex = activePlayheadClipIndex,
                 playheadMs = shownPlayheadMs,
+                splitFlash = splitFlash,
                 isPlaying = player.isPlaying,
                 isTrimming = isTrimming,
+                onSplitFlashFinished = { splitFlash = null },
                 onScrubStart = { player.pause() },
                 onScrub = scrubTo,
                 onScrubEnd = scrubEnd,
                 onSelectClip = selectClip,
+                onClearSelection = { selectedClipId = null },
                 onTrimStart = { player.pause() },
                 onTrimPreview = { preview -> trimPreview = preview },
                 onTrimCommit = commitTrim,
                 onTrimCancel = { trimPreview = null },
                 onReorder = reorder,
+                onReorderFeedback = { reorderFeedback = it },
             )
 
             if (saveFailed) {
@@ -887,15 +929,27 @@ private fun EditorScreen(
                 )
             }
 
+            val metadataClip = displaySelectedClip ?: focusClip
             BottomToolbar(
-                selectedClip = displaySelectedClip,
-                asset = active.asset,
-                selectedIndex = active.index,
-                clipCount = clips.size,
-                onResetTrim = resetTrim,
-                onMoveLeft = { reorder(active.index, active.index - 1) },
-                onMoveRight = { reorder(active.index, active.index + 1) },
-                onAddClips = onAddClips,
+                selectionMode = selectedTarget != null,
+                selectedTrackType = selectedTarget?.trackType,
+                statusText = statusText,
+                rangeText = "${formatPreciseClock(metadataClip.sourceInMs)} – " +
+                    formatPreciseClock(metadataClip.sourceOutMs),
+                canMoveLeft = selectedIndex != null && selectedIndex > 0,
+                canMoveRight = selectedIndex != null && selectedIndex < clips.lastIndex,
+                canSkimPrev = prevStartMs != null,
+                canSkimNext = nextStartMs != null,
+                splitEnabled = splitCandidate != null,
+                onSkimPrev = { prevStartMs?.let(skimTo) },
+                onSkimNext = { nextStartMs?.let(skimTo) },
+                onMoveLeft = { selectedIndex?.let { reorder(it, it - 1) } },
+                onMoveRight = { selectedIndex?.let { reorder(it, it + 1) } },
+                onSplit = splitSelectedClip,
+                onDelete = deleteSelectedClip,
+                onAddClips = {
+                    onAddClips(displayClips.insertionIndexAtCursor(shownPlayheadMs))
+                },
             )
         }
     }
@@ -910,16 +964,28 @@ private fun EditorScreen(
 
 @Composable
 private fun BottomToolbar(
-    selectedClip: TimelineClip,
-    asset: MediaAsset,
-    selectedIndex: Int,
-    clipCount: Int,
-    onResetTrim: () -> Unit,
+    selectionMode: Boolean,
+    selectedTrackType: TrackType?,
+    statusText: String,
+    rangeText: String,
+    canMoveLeft: Boolean,
+    canMoveRight: Boolean,
+    canSkimPrev: Boolean,
+    canSkimNext: Boolean,
+    splitEnabled: Boolean,
+    onSkimPrev: () -> Unit,
+    onSkimNext: () -> Unit,
     onMoveLeft: () -> Unit,
     onMoveRight: () -> Unit,
+    onSplit: () -> Unit,
+    onDelete: () -> Unit,
     onAddClips: () -> Unit,
 ) {
-    val trimmed = selectedClip.sourceInMs > 0L || selectedClip.sourceOutMs < asset.durationMs
+    val accent by animateColorAsState(
+        targetValue = trackAccentColor(selectedTrackType ?: TrackType.VIDEO),
+        animationSpec = tween(durationMillis = 200),
+        label = "trackAccent",
+    )
     Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
         Column(
             modifier = Modifier
@@ -928,7 +994,7 @@ private fun BottomToolbar(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = "Clip ${selectedIndex + 1} of $clipCount · ${formatDurationCompact(selectedClip.durationMs)}",
+                    text = statusText,
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
@@ -936,7 +1002,7 @@ private fun BottomToolbar(
                     modifier = Modifier.weight(1f),
                 )
                 Text(
-                    text = "${formatPreciseClock(selectedClip.sourceInMs)} – ${formatPreciseClock(selectedClip.sourceOutMs)}",
+                    text = rangeText,
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -945,31 +1011,76 @@ private fun BottomToolbar(
             Spacer(Modifier.height(6.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                ToolbarIconButton(
-                    icon = Icons.Rounded.Restore,
-                    description = "Reset trim",
-                    enabled = trimmed,
-                    onClick = onResetTrim,
-                )
-                ToolbarIconButton(
-                    icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                    description = "Move clip left",
-                    enabled = selectedIndex > 0,
-                    onClick = onMoveLeft,
-                )
-                ToolbarIconButton(
-                    icon = Icons.AutoMirrored.Rounded.ArrowForward,
-                    description = "Move clip right",
-                    enabled = selectedIndex < clipCount - 1,
-                    onClick = onMoveRight,
-                )
+                AnimatedContent(
+                    targetState = selectionMode,
+                    transitionSpec = {
+                        fadeIn(tween(durationMillis = 180)) togetherWith fadeOut(tween(durationMillis = 140))
+                    },
+                    modifier = Modifier.weight(1f),
+                    label = "bottomBarMode",
+                ) { inSelection ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (inSelection) {
+                            ToolbarIconButton(
+                                icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                                description = "Move clip back",
+                                enabled = canMoveLeft,
+                                accent = accent,
+                                onClick = onMoveLeft,
+                            )
+                            ToolbarLabeledButton(
+                                icon = Icons.Rounded.ContentCut,
+                                label = "Split",
+                                description = "Split clip",
+                                enabled = splitEnabled,
+                                accent = accent,
+                                onClick = onSplit,
+                            )
+                            ToolbarIconButton(
+                                icon = Icons.AutoMirrored.Rounded.ArrowForward,
+                                description = "Move clip next",
+                                enabled = canMoveRight,
+                                accent = accent,
+                                onClick = onMoveRight,
+                            )
+                            ToolbarIconButton(
+                                icon = Icons.Rounded.DeleteOutline,
+                                description = "Delete clip",
+                                enabled = true,
+                                accent = MaterialTheme.colorScheme.error,
+                                onClick = onDelete,
+                            )
+                        } else {
+                            ToolbarIconButton(
+                                icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                                description = "Previous clip start",
+                                enabled = canSkimPrev,
+                                accent = accent,
+                                onClick = onSkimPrev,
+                            )
+                            Spacer(Modifier.size(48.dp))
+                            ToolbarIconButton(
+                                icon = Icons.AutoMirrored.Rounded.ArrowForward,
+                                description = "Next clip start",
+                                enabled = canSkimNext,
+                                accent = accent,
+                                onClick = onSkimNext,
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
                 ToolbarIconButton(
                     icon = Icons.Rounded.Add,
                     description = "Add clips",
                     enabled = true,
+                    accent = accent,
                     onClick = onAddClips,
                 )
             }
@@ -978,10 +1089,46 @@ private fun BottomToolbar(
 }
 
 @Composable
+private fun ToolbarLabeledButton(
+    icon: ImageVector,
+    label: String,
+    description: String,
+    enabled: Boolean,
+    accent: Color,
+    onClick: () -> Unit,
+) {
+    FilledTonalButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier
+            .height(48.dp)
+            .semantics { contentDescription = description },
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+        colors = ButtonDefaults.filledTonalButtonColors(
+            contentColor = accent,
+            disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f),
+        ),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
 private fun ToolbarIconButton(
     icon: ImageVector,
     description: String,
     enabled: Boolean,
+    accent: Color,
     onClick: () -> Unit,
 ) {
     FilledTonalIconButton(
@@ -990,6 +1137,10 @@ private fun ToolbarIconButton(
         modifier = Modifier
             .size(48.dp)
             .semantics { contentDescription = description },
+        colors = IconButtonDefaults.filledTonalIconButtonColors(
+            contentColor = accent,
+            disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f),
+        ),
     ) {
         Icon(
             imageVector = icon,
